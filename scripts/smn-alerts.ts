@@ -341,14 +341,23 @@ async function fetchLiveSmnAlerts(): Promise<SmnAlertsPayload> {
     }
   }
 
-  const parsedResults = await mapWithConcurrency(capLinks, 10, async (link) => {
-    try {
-      const capXml = await fetchTextWithTimeout(link, 7000);
-      return parseCapXml(capXml, link);
-    } catch {
-      return null;
+  const capErrors: string[] = [];
+  const parsedResults = await mapWithConcurrency(capLinks, 4, async (link) => {
+    for (let intento = 0; intento < 3; intento++) {
+      try {
+        const capXml = await fetchTextWithTimeout(link, 20000);
+        const parsed = parseCapXml(capXml, link);
+        if (!parsed && capErrors.length < 3) capErrors.push(`sin datos utiles: ${link} -> ${capXml.slice(0, 120)}`);
+        return parsed;
+      } catch (err) {
+        if (intento === 2 && capErrors.length < 3) capErrors.push(`${link}: ${err instanceof Error ? err.message : err}`);
+        await new Promise((r) => setTimeout(r, 1500 * (intento + 1)));
+      }
     }
+    return null;
   });
+  console.log(`CAP: ${capLinks.length} enlaces en el RSS`);
+  capErrors.forEach((e) => console.log("  aviso:", e));
 
   const alerts = parsedResults.filter((a): a is ParsedSmnCapAlert => a !== null);
   const shortTermAlerts = acpRssXml ? parseShortTermRss(acpRssXml) : [];
@@ -378,6 +387,14 @@ async function main() {
   const sameContent =
     prev && JSON.stringify(prev.alerts) === JSON.stringify(payload.alerts) &&
     JSON.stringify(prev.shortTermAlerts) === JSON.stringify(payload.shortTermAlerts);
+  // Resguardo: si no se pudo bajar ninguna alerta CAP, se conservan las anteriores que sigan vigentes
+  if (payload.alerts.length === 0 && prev && Array.isArray(prev.alerts) && prev.alerts.length > 0) {
+    const now = Date.now();
+    const vigentes = prev.alerts.filter((a: any) => !a.expires || Date.parse(a.expires) > now);
+    console.log(`Sin alertas CAP nuevas: se conservan ${vigentes.length} vigentes de la corrida anterior`);
+    payload.alerts = vigentes;
+    payload.stale = true;
+  }
   writeFileSync(out, JSON.stringify(payload) + "\n");
   console.log(`SMN: ${payload.alerts.length} alertas CAP, ${payload.shortTermAlerts.length} avisos a corto plazo${sameContent ? " (sin cambios)" : ""}`);
 }
