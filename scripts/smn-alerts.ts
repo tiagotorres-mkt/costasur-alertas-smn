@@ -324,6 +324,8 @@ function parseShortTermRss(xml: string): ParsedSmnShortTermAlert[] {
   return out;
 }
 
+const PREV_BY_URL = new Map<string, ParsedSmnCapAlert>();
+
 async function fetchLiveSmnAlerts(): Promise<SmnAlertsPayload> {
   const [capRssXml, acpRssXml] = await Promise.all([
     fetchTextWithTimeout(SMN_CAP_RSS_URL, 8000),
@@ -342,21 +344,28 @@ async function fetchLiveSmnAlerts(): Promise<SmnAlertsPayload> {
   }
 
   const capErrors: string[] = [];
-  const parsedResults = await mapWithConcurrency(capLinks, 4, async (link) => {
-    for (let intento = 0; intento < 3; intento++) {
+  let reusadas = 0;
+  const parsedResults = await mapWithConcurrency(capLinks, 2, async (link) => {
+    // Cada XML del SMN es inmutable (lleva fecha en el nombre): si ya lo teníamos, no se vuelve a pedir
+    const cached = PREV_BY_URL.get(link);
+    if (cached) {
+      reusadas++;
+      return cached;
+    }
+    for (let intento = 0; intento < 4; intento++) {
       try {
         const capXml = await fetchTextWithTimeout(link, 20000);
         const parsed = parseCapXml(capXml, link);
         if (!parsed && capErrors.length < 3) capErrors.push(`sin datos utiles: ${link} -> ${capXml.slice(0, 120)}`);
         return parsed;
       } catch (err) {
-        if (intento === 2 && capErrors.length < 3) capErrors.push(`${link}: ${err instanceof Error ? err.message : err}`);
-        await new Promise((r) => setTimeout(r, 1500 * (intento + 1)));
+        if (intento === 3 && capErrors.length < 3) capErrors.push(`${link}: ${err instanceof Error ? err.message : err}`);
+        await new Promise((r) => setTimeout(r, 4000 * (intento + 1)));
       }
     }
     return null;
   });
-  console.log(`CAP: ${capLinks.length} enlaces en el RSS`);
+  console.log(`CAP: ${capLinks.length} enlaces en el RSS (${reusadas} reutilizadas de la corrida anterior)`);
   capErrors.forEach((e) => console.log("  aviso:", e));
 
   const alerts = parsedResults.filter((a): a is ParsedSmnCapAlert => a !== null);
@@ -375,6 +384,8 @@ async function fetchLiveSmnAlerts(): Promise<SmnAlertsPayload> {
 
 async function main() {
   const out = process.argv[2] || "smn-alerts.json";
+  const prev = existsSync(out) ? JSON.parse(readFileSync(out, "utf8")) : null;
+  for (const a of prev?.alerts || []) if (a && a.sourceUrl) PREV_BY_URL.set(a.sourceUrl, a);
   const payload = await fetchLiveSmnAlerts();
   // Coordenadas a 3 decimales (~100 m): alcanza para saber si un lugar cae dentro del aviso y baja mucho el peso
   const r3 = (n: number) => Math.round(n * 1000) / 1000;
@@ -383,7 +394,6 @@ async function main() {
     a.bbox = a.bbox.map(r3) as [number, number, number, number];
   }
   // Si el SMN respondió pero vacío por un error de red en todos los CAP, no pisar datos buenos recientes
-  const prev = existsSync(out) ? JSON.parse(readFileSync(out, "utf8")) : null;
   const sameContent =
     prev && JSON.stringify(prev.alerts) === JSON.stringify(payload.alerts) &&
     JSON.stringify(prev.shortTermAlerts) === JSON.stringify(payload.shortTermAlerts);
